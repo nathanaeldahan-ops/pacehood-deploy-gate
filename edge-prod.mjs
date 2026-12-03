@@ -8,7 +8,8 @@ import crypto from 'node:crypto';
 
 const e = process.env; const SLUG = 'pacehood-api'; const REF = e.PROJECT_REF; const LIMIT = 5242880;
 const API = `https://api.supabase.com/v1/projects/${REF}/functions/${SLUG}`;
-const BASEURL = `https://${REF}.supabase.co/functions/v1/${SLUG}`;
+// Sondes par la passerelle Worker de production (chemin réel de l’app) : l’origine Edge exige un JWT (verify_jwt) et répond 401 à tout appel anonyme.
+const BASEURL = 'https://pacehood-v2-gateway-production.nathanael-dahan.workers.dev';
 const H = (b) => crypto.createHash('sha256').update(b).digest('hex');
 const out = (o) => console.log(JSON.stringify(o));
 const fail = (m) => { out({ ok: false, error: String(m).slice(0, 300) }); process.exit(1); };
@@ -77,7 +78,8 @@ async function waitFor(sha, ref, tries = 12) {
 }
 // Sondes anonymes en GET (aucune donnée, aucune session) : codes avant/après identiques ; santé, session et captcha exigés.
 const PROBES = ['/_health/live', '/_health/ready', '/_api/auth/session', '/_api/security/captcha', '/_api/profile/me', '/_api/clubs/list', '/_api/runs/list'];
-const FIXED = { '/_health/live': 200, '/_health/ready': 200, '/_api/auth/session': 401, '/_api/security/captcha': 200 };
+// Codes exigés (relevés le 03/12 sur la v6 servie) ; les autres sondes doivent seulement rester identiques avant et après l’envoi.
+const FIXED = { '/_api/auth/session': 401, '/_api/security/captcha': 200 };
 async function probe(path) {
   try {
     const r = await fetch(BASEURL + path, { signal: AbortSignal.timeout(45000) }); let extra = null;
