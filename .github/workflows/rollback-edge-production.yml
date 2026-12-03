@@ -1,0 +1,87 @@
+# Passerelle de production Pacehood : retour arrière Edge vers la base épinglée (dépôt public minimal, aucun secret dans ce fichier). Jamais exécuté à ce jour.
+# Le paquet de base est relu dans le dépôt privé (artefact « base-edge-production », fichier base.ezbr), vérifié (sha256 = base épinglée), puis envoyé UNE fois,
+# seulement si la fonction sert exactement le paquet annoncé (current_ezbr). Environnement GitHub « production-rollback » (approbation du propriétaire).
+name: Retour arrière Edge production
+run-name: ${{ format('edge-prod-rollback {0} {1}', inputs.go_id, inputs.sha256) }}
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Numéro (chiffres) du run du dépôt privé qui a produit le paquet de base'
+        required: true
+      sha256:
+        description: 'sha256 (64 hex) du paquet de base à réinstaller : doit être la base épinglée dans ce workflow'
+        required: true
+      current_ezbr:
+        description: 'sha256 (64 hex) du paquet actuellement servi (le candidat déployé)'
+        required: true
+      go_id:
+        description: 'Identifiant du GO du propriétaire (6 à 40 caractères : lettres, chiffres, tirets)'
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: edge-production
+  cancel-in-progress: false
+env:
+  PROJECT_REF: akkgynlwkzwkucfkzouv
+  SOURCE_REPO: nathanaeldahan-ops/pacehood-mobile-build
+  PINNED_BASE_EZBR: 7164b364f058d047f9518c3ede41158e12984ef5785be08c92dfd329c9a32456
+  RUN_ID: ${{ inputs.run_id }}
+  EXPECT_SHA256: ${{ inputs.sha256 }}
+  BASE_EZBR: ${{ inputs.sha256 }}
+  CURRENT_EZBR: ${{ inputs.current_ezbr }}
+  GO_ID: ${{ inputs.go_id }}
+  ARTIFACT_NAME: base-edge-production
+  ARTIFACT_FILE: base.ezbr
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production-rollback
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Lancement depuis la branche par défaut, première tentative seulement
+        env:
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          [ "$GITHUB_REF" = "$DEFAULT_REF" ] || { echo "lancement refusé : branche par défaut seulement" >&2; exit 1; }
+          [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] || { echo "nouvelle tentative (Re-run) refusée : nouveau run, nouveau go_id, nouveau GO" >&2; exit 1; }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Outil (empreinte affichée), essais à sec sans réseau ni secret, entrées publiques
+        run: |
+          node --check edge-prod.mjs
+          [ "$(grep -c "'PATCH'" edge-prod.mjs)" = "1" ] || { echo "nombre de PATCH inattendu" >&2; exit 1; }
+          echo "### edge-prod.mjs sha256 : $(sha256sum edge-prod.mjs | cut -d' ' -f1) ; base à réinstaller : $EXPECT_SHA256 ; servi attendu : $CURRENT_EZBR ; GO : $GO_ID" >> "$GITHUB_STEP_SUMMARY"
+          node test-edge-prod.mjs | tail -4
+          node edge-prod.mjs check-inputs rollback
+          mkdir -p "$RUNNER_TEMP/w"
+      - name: Paquet de base relu dans le dépôt privé (jeton en lecture seule)
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs fetch-zip "$RUNNER_TEMP/w/artefact.zip"
+      - name: "Extraction : un seul fichier attendu, signature EZBR, sha256 égal à la base épinglée"
+        run: node edge-prod.mjs unzip "$RUNNER_TEMP/w/artefact.zip" "$ARTIFACT_FILE" "$RUNNER_TEMP/w/base.ezbr" "$EXPECT_SHA256"
+      - name: "rollback-put : UN SEUL envoi de la base (paquet servi = current_ezbr exigé)"
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs rollback-put "$RUNNER_TEMP/w/base.ezbr" "$RUNNER_TEMP/w/meta.json" "$RUNNER_TEMP/w/marker"
+      - name: "post : le fournisseur sert la base (ACTIVE, même configuration)"
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs post "$EXPECT_SHA256" "$RUNNER_TEMP/w/meta.json"
+      - name: "Contrôles HTTP après envoi (santé, session, captcha : codes exigés)"
+        run: node edge-prod.mjs verify-fixed
