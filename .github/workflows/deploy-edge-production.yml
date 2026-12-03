@@ -1,0 +1,123 @@
+# Passerelle de production Pacehood : livraison Edge (dépôt public minimal, aucun code applicatif, aucun secret dans ce fichier).
+# Jamais exécuté à ce jour. Le paquet candidat est construit dans le dépôt privé (artefact « precontrole-edge-<SHA> » du workflow de précontrôle, fichier cand.ezbr) ;
+# ici il est seulement relu (jeton en lecture seule), vérifié (sha256 exact), puis envoyé UNE fois. L’approbation est celle de l’environnement « production ».
+# Garde-fous : lancement depuis la branche par défaut seulement, première tentative seulement (pas de Re-run), base épinglée, candidat égal au sha256 saisi,
+# paquet servi relu et conservé sur le runner avant l’envoi, restauration automatique si un contrôle diverge, un seul PATCH, aucun artefact publié.
+# Journaux : empreintes, statuts et codes HTTP seulement. Jamais de valeur de secret ni de corps de réponse.
+name: Déploiement Edge production
+run-name: ${{ format('edge-prod-deploy {0} {1}', inputs.go_id, inputs.sha256) }}
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Numéro (chiffres) du run du dépôt privé qui a produit le paquet candidat'
+        required: true
+      cand_sha:
+        description: 'SHA complet (40 hex) du commit candidat (artefact « precontrole-edge-<SHA> » du run privé)'
+        required: true
+      sha256:
+        description: 'sha256 (64 hex) du paquet candidat, relevé dans le résumé du run privé'
+        required: true
+      base_ezbr:
+        description: 'sha256 (64 hex) du paquet actuellement servi : doit être la base épinglée dans ce workflow'
+        required: true
+      go_id:
+        description: 'Identifiant du GO du propriétaire (6 à 40 caractères : lettres, chiffres, tirets)'
+        required: true
+permissions:
+  contents: read
+# Un seul run à la fois (partagé avec le retour arrière), jamais d’annulation d’un run en cours.
+concurrency:
+  group: edge-production
+  cancel-in-progress: false
+env:
+  PROJECT_REF: akkgynlwkzwkucfkzouv
+  SOURCE_REPO: nathanaeldahan-ops/pacehood-mobile-build
+  # Base servie (empreinte EZBR). Constante volontaire : un changement exige un commit relu de ce dépôt après chaque livraison.
+  PINNED_BASE_EZBR: 7164b364f058d047f9518c3ede41158e12984ef5785be08c92dfd329c9a32456
+  RUN_ID: ${{ inputs.run_id }}
+  EXPECT_SHA256: ${{ inputs.sha256 }}
+  BASE_EZBR: ${{ inputs.base_ezbr }}
+  GO_ID: ${{ inputs.go_id }}
+  CAND_SHA: ${{ inputs.cand_sha }}
+  ARTIFACT_NAME: precontrole-edge-${{ inputs.cand_sha }}
+  ARTIFACT_FILE: cand.ezbr
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Protection manuelle : l’environnement « production » exige l’approbation du propriétaire, est limité à la branche par défaut, et porte seuls les deux secrets.
+    environment: production
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Lancement depuis la branche par défaut, première tentative seulement
+        env:
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          [ "$GITHUB_REF" = "$DEFAULT_REF" ] || { echo "lancement refusé : branche par défaut seulement" >&2; exit 1; }
+          [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] || { echo "nouvelle tentative (Re-run) refusée : nouveau run, nouveau go_id, nouveau GO" >&2; exit 1; }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Outil (empreinte affichée), essais à sec sans réseau ni secret, entrées publiques
+        run: |
+          node --check edge-prod.mjs
+          [ "$(grep -c "'PATCH'" edge-prod.mjs)" = "1" ] || { echo "nombre de PATCH inattendu" >&2; exit 1; }
+          got=$(sha256sum edge-prod.mjs | cut -d' ' -f1)
+          echo "edge-prod.mjs sha256 : $got"
+          { echo "### edge-prod.mjs sha256 : $got"; echo "### Candidat : $EXPECT_SHA256 ; base épinglée : $PINNED_BASE_EZBR ; GO : $GO_ID"; } >> "$GITHUB_STEP_SUMMARY"
+          node test-edge-prod.mjs | tail -4
+          node edge-prod.mjs check-inputs deploy
+          mkdir -p "$RUNNER_TEMP/w"
+      - name: Sondes avant (7 GET anonymes ; codes exigés déjà tenus par la version servie, sinon arrêt)
+        run: node edge-prod.mjs probe "$RUNNER_TEMP/w/before-probes.json"
+      - name: Paquet candidat relu dans le dépôt privé (jeton en lecture seule) puis vérifié (sha256 exact)
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs fetch-zip "$RUNNER_TEMP/w/artefact.zip"
+      - name: "Extraction : un seul fichier attendu, signature EZBR, sha256 égal à l’entrée"
+        run: node edge-prod.mjs unzip "$RUNNER_TEMP/w/artefact.zip" "$ARTIFACT_FILE" "$RUNNER_TEMP/w/cand.ezbr" "$EXPECT_SHA256"
+      - name: "pre : fonction servie = base attendue (lecture seule)"
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs pre "$RUNNER_TEMP/w/before-meta.json"
+      - name: "fetch-rollback : paquet réellement servi relu (GET /body), vérifié et conservé sur le runner (lecture seule)"
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs fetch-rollback "$RUNNER_TEMP/w/retour.ezbr" "$RUNNER_TEMP/w/before-meta.json"
+      - name: "put : UN SEUL envoi du candidat"
+        id: put
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs put "$RUNNER_TEMP/w/cand.ezbr" "$EXPECT_SHA256" "$RUNNER_TEMP/w/before-probes.json" "$RUNNER_TEMP/w/retour.ezbr" "$RUNNER_TEMP/w/before-meta.json"
+      - name: "post : le fournisseur sert l’empreinte du candidat (ACTIVE, même configuration)"
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs post "$EXPECT_SHA256" "$RUNNER_TEMP/w/before-meta.json"
+      - name: "Contrôles HTTP après envoi (7 GET anonymes : mêmes codes qu’avant l’envoi)"
+        id: verify
+        run: node edge-prod.mjs verify-http "$RUNNER_TEMP/w/before-probes.json"
+      - name: "restore : paquet de retour renvoyé si l’envoi a été tenté et que les contrôles ne sont pas tous réussis (échec, annulation ou délai dépassé)"
+        # Condition volontairement large : l’outil ne renvoie rien sans le marqueur .attempted (écrit AVANT le PATCH), donc un déclenchement superflu est sans effet.
+        if: ${{ always() && steps.put.outcome != 'skipped' && steps.verify.outcome != 'success' }}
+        timeout-minutes: 12
+        env:
+          SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+        run: |
+          set +x
+          node edge-prod.mjs restore "$RUNNER_TEMP/w/retour.ezbr" "$RUNNER_TEMP/w/before-probes.json" "$RUNNER_TEMP/w/before-meta.json"
