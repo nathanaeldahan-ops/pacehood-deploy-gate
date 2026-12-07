@@ -26,7 +26,7 @@ concurrency:
 env:
   PROJECT_REF: akkgynlwkzwkucfkzouv
   SOURCE_REPO: nathanaeldahan-ops/pacehood-mobile-build
-  PINNED_BASE_EZBR: a02d2df57fe1545ce4a49bbe2cfdcbd5ac43f77bd4dd15c70aa82b5247fa0915
+  PINNED_BASE_EZBR: 0cbf7c1013bf5053fc9163c2c79c85d93c11b27ce4248f3feba49040fa4231b2
   RUN_ID: ${{ inputs.run_id }}
   EXPECT_SHA256: ${{ inputs.sha256 }}
   BASE_EZBR: ${{ inputs.sha256 }}
