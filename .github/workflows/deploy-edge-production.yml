@@ -34,7 +34,7 @@ env:
   PROJECT_REF: akkgynlwkzwkucfkzouv
   SOURCE_REPO: nathanaeldahan-ops/pacehood-mobile-build
   # Base servie (empreinte EZBR). Constante volontaire : un changement exige un commit relu de ce dépôt après chaque livraison.
-  PINNED_BASE_EZBR: 400b83681d01c8806ce07742272b6ac780142edc851b5e594a4ceecfafcadd41
+  PINNED_BASE_EZBR: 4c4a5a7f9fb869283c3fb98f1b633253dd02ddc3cb0ccaa2375e9dd8a95f4c6e
   RUN_ID: ${{ inputs.run_id }}
   EXPECT_SHA256: ${{ inputs.sha256 }}
   BASE_EZBR: ${{ inputs.base_ezbr }}
