@@ -1,0 +1,118 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+
+const RUNTIME = 'public.ecr.aws/supabase/edge-runtime@sha256:983aae7961cf5bded37453013831f4764cd00c91c3cde2eb330b8287fa6f7cc3';
+const READ_ONLY = 'https://api.supabase.com/v1/projects/akkgynlwkzwkucfkzouv/database/query/read-only';
+const SELECT_MIGRATIONS = 'select name, sha256 from public.schema_migrations order by name';
+const MAX_ESZIP_BYTES = 64_000_000;
+
+function stop(reason) {
+  throw new MigrationCheckError(reason);
+}
+
+export class MigrationCheckError extends Error {}
+
+function indexMigrations(rows) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 2000) stop('registre vide ou illisible');
+  const migrations = new Map();
+  for (const row of rows) {
+    if (typeof row?.name !== 'string' || !/^\d{4}_[a-z0-9_]+\.sql$/.test(row.name) ||
+        typeof row.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.sha256) || migrations.has(row.name)) {
+      stop('migration invalide ou dupliquée');
+    }
+    migrations.set(row.name, row.sha256);
+  }
+  return migrations;
+}
+
+export function migrationDrift(bundleRows, registryRows) {
+  const bundle = indexMigrations(bundleRows);
+  const registry = indexMigrations(registryRows);
+  return {
+    missing: [...registry.keys()].filter(name => !bundle.has(name)),
+    changed: [...bundle.keys()].filter(name => registry.has(name) && registry.get(name) !== bundle.get(name)),
+    unapplied: [...bundle.keys()].filter(name => !registry.has(name)),
+  };
+}
+
+export function parseMigrationModule(source, expectedSource) {
+  const match = /^\s*export default (\[[\s\S]*?\])(?: as const)?;\s*export const sourceSha = "([0-9a-f]{40})";\s*$/.exec(source);
+  if (!match || (expectedSource && match[2] !== expectedSource)) stop('manifeste embarqué ou SHA source invalide');
+  let rows;
+  try { rows = JSON.parse(match[1]); } catch { stop('JSON du manifeste embarqué illisible'); }
+  indexMigrations(rows);
+  return { rows, sourceSha: match[2] };
+}
+
+function readExtractedFile(root, relativePath) {
+  const file = path.join(root, ...relativePath.split('/'));
+  if (!fs.lstatSync(file).isFile() || !fs.realpathSync(file).startsWith(fs.realpathSync(root) + path.sep) ||
+      fs.statSync(file).size > 512_000) stop('fichier du paquet inattendu');
+  return fs.readFileSync(file, 'utf8');
+}
+
+export function readBundleMigrations(ezbr, expectedSource) {
+  if (ezbr.subarray(0, 4).toString('ascii') !== 'EZBR') stop('signature EZBR absente');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-migrations-'));
+  try {
+    const input = fs.mkdtempSync(path.join(scratch, 'input-'));
+    const output = fs.mkdtempSync(path.join(scratch, 'output-'));
+    fs.writeFileSync(path.join(input, 'package.eszip'), zlib.brotliDecompressSync(
+      ezbr.subarray(4), { maxOutputLength: MAX_ESZIP_BYTES },
+    ));
+    const result = spawnSync('docker', [
+      'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+      '--mount', 'type=bind,source=' + input + ',target=/input,readonly',
+      '--mount', 'type=bind,source=' + output + ',target=/output',
+      RUNTIME, 'unbundle', '--eszip', '/input/package.eszip', '--output', '/output',
+    ], { stdio: 'ignore', timeout: 180_000 });
+    if (result.status !== 0) stop('extraction du paquet Edge en échec');
+
+    const layouts = [
+      { entry: 'supabase/pacehood-api/index.ts', from: '../../migrations.ts', manifest: 'migrations.ts' },
+      { entry: 'supabase/functions/pacehood-api/index.ts', from: '../../migrations.ts', manifest: 'supabase/migrations.ts' },
+      { entry: 'supabase/functions/pacehood-api/index.ts', from: './migrations.ts', manifest: 'supabase/functions/pacehood-api/migrations.ts' },
+      { entry: 'index.ts', from: './migrations.ts', manifest: 'migrations.ts' },
+    ];
+    const valid = layouts.filter(layout => {
+      if (!fs.existsSync(path.join(output, layout.entry))) return false;
+      const code = readExtractedFile(output, layout.entry);
+      const imports = Array.from(code.matchAll(/\bimport\s+\w+\s*,\s*\{\s*sourceSha\s*\}\s+from\s+["']([^"']+)["']/g));
+      return imports.length === 1 && imports[0][1] === layout.from;
+    });
+    if (valid.length !== 1) stop('point d’entrée ou import du manifeste non reconnu');
+    return parseMigrationModule(readExtractedFile(output, valid[0].manifest), expectedSource);
+  } catch (error) {
+    if (error instanceof MigrationCheckError) throw error;
+    stop('archive ou fichiers du manifeste illisibles');
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+export async function assertProductionMigrations(bundles, token, fetchFn = fetch) {
+  if (!/^sbp_[A-Za-z0-9_-]{20,}$/.test(token ?? '')) stop('jeton de lecture des migrations absent ou invalide');
+  let response;
+  try {
+    response = await fetchFn(READ_ONLY, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: SELECT_MIGRATIONS }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch { stop('registre de production injoignable'); }
+  if (!response.ok) stop('registre de production HTTP ' + response.status);
+  let rows;
+  try { rows = await response.json(); } catch { stop('réponse du registre illisible'); }
+  for (const { label, migrations } of bundles) {
+    const drift = migrationDrift(migrations.rows, rows);
+    if (Object.values(drift).some(names => names.length)) {
+      stop(label + ' ' + JSON.stringify(drift));
+    }
+  }
+  return rows.length;
+}

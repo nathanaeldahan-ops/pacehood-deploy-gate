@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { assertProductionMigrations, migrationDrift, parseMigrationModule } from './migration-preflight.mjs';
 
 const TOOL = path.join(path.dirname(fileURLToPath(import.meta.url)), 'edge-prod.mjs'); const SRC = fs.readFileSync(TOOL, 'utf8');
 const BASE = '7164b364f058d047f9518c3ede41158e12984ef5785be08c92dfd329c9a32456', CAND = 'b'.repeat(64), CUR = 'd'.repeat(64);
@@ -71,5 +72,44 @@ r = run(['rollback-put', T('base.ezbr'), T('m'), T('mk')], { ...E, BASE_EZBR: CA
 r = run(['pre', T('m')]); assert.equal(r.code, 1); assert.match(r.out, /SUPABASE_FUNCTIONS_TOKEN absent/); ok('pre sans jeton : arrêt avant tout réseau');
 r = run(['pre', T('m')], { SUPABASE_FUNCTIONS_TOKEN: 'sbp_MARQ' }); assert.equal(r.code, 1); assert.ok(!r.out.includes('MARQ')); ok('jeton Supabase de forme invalide refusé sans afficher sa valeur');
 r = run(['fetch-zip', T('z')], { SOURCE_REPO: 'a/b', RUN_ID: '123456', ARTIFACT_NAME: 'candidat-edge-production', SOURCE_READ_TOKEN: 'github_pat_MARQ' }); assert.equal(r.code, 1); assert.ok(!r.out.includes('MARQ') && !r.out.includes('a/b')); ok('jeton GitHub de forme invalide refusé sans afficher sa valeur ni le dépôt');
+// 5. Contrôle commercial avant le PATCH, avec API de lecture simulée.
+const sql = 'select name, sha256 from public.schema_migrations order by name';
+const m50 = { name: '0050_v2_race_catalog_event_visuals.sql', sha256: '1'.repeat(64) };
+const m56 = { name: '0056_v2_site_audience.sql', sha256: '2'.repeat(64) };
+const old50 = { ...m50, sha256: '3'.repeat(64) };
+const testToken = 'sbp_' + 't'.repeat(24); // valeur factice, jamais envoyée sur le réseau
+const active = [m50, m56];
+const migrationPackage = { label: 'paquet', migrations: { rows: active } };
+assert.deepEqual(migrationDrift([old50], active), { missing: [m56.name], changed: [m50.name], unapplied: [] });
+assert.deepEqual(migrationDrift(active, [m50]), { missing: [], changed: [], unapplied: [m56.name] });
+assert.throws(() => migrationDrift([m50, m50], active), /invalide ou dupliquée/);
+assert.throws(() => migrationDrift(active, []), /registre vide/);
+ok('dérive 0050/0056, doublon, registre vide et migration non appliquée refusés');
+
+const manifestSource = 'export default ' + JSON.stringify(active, null, 2) + ';\nexport const sourceSha = "' + CS + '";\n';
+assert.deepEqual(parseMigrationModule(manifestSource, CS), { rows: active, sourceSha: CS });
+assert.throws(() => parseMigrationModule(manifestSource, '1'.repeat(40)), /SHA source invalide/);
+assert.throws(() => parseMigrationModule(manifestSource + 'console.log("extra");'), /manifeste embarqué/);
+ok('manifeste compilé lu comme données et lié au SHA candidat');
+
+const readOnly = async (url, opts) => {
+  assert.equal(url, 'https://api.supabase.com/v1/projects/' + ENV.PROJECT_REF + '/database/query/read-only');
+  assert.equal(opts.method, 'POST');
+  assert.equal(opts.redirect, 'error');
+  assert.equal(opts.body, JSON.stringify({ query: sql }));
+  return Response.json(active);
+};
+assert.equal(await assertProductionMigrations([migrationPackage], testToken, readOnly), 2);
+await assert.rejects(() => assertProductionMigrations([migrationPackage], testToken, async () => new Response(null, { status: 403 })), /HTTP 403/);
+await assert.rejects(() => assertProductionMigrations([migrationPackage], testToken, async () => new Response('invalid')), /illisible/);
+await assert.rejects(() => assertProductionMigrations([migrationPackage], undefined, readOnly), /absent ou invalide/);
+await assert.rejects(() => assertProductionMigrations([migrationPackage, { label: 'retour', migrations: { rows: [old50] } }], testToken, readOnly), /retour.*0056.*0050/);
+ok('requête réellement en lecture seule, backup incompatible et échecs de lecture bloquants');
+
+const putBody = SRC.slice(SRC.indexOf('async function put('), SRC.indexOf('async function waitFor('));
+assert.ok(putBody.indexOf('await checkMigrations(') < putBody.indexOf("mgmt('PATCH'"));
+assert.ok(putBody.indexOf('await checkMigrations(') < putBody.indexOf("writeFileSync(marker"));
+ok('contrôle commun exécuté avant le marqueur de tentative et le PATCH');
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`1..${n}\n# tests ${n}\n# pass ${n}\n# fail 0`);
