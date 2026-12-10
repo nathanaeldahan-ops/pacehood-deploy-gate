@@ -26,7 +26,7 @@ concurrency:
 env:
   PROJECT_REF: akkgynlwkzwkucfkzouv
   SOURCE_REPO: nathanaeldahan-ops/pacehood-mobile-build
-  PINNED_BASE_EZBR: 4c4a5a7f9fb869283c3fb98f1b633253dd02ddc3cb0ccaa2375e9dd8a95f4c6e
+  PINNED_BASE_EZBR: 8b20acf6ba47d80ae145552a17802abe964fd4747a41d33cc5b38dd8bf3970ea
   RUN_ID: ${{ inputs.run_id }}
   EXPECT_SHA256: ${{ inputs.sha256 }}
   BASE_EZBR: ${{ inputs.sha256 }}
@@ -74,6 +74,7 @@ jobs:
       - name: "rollback-put : UN SEUL envoi de la base (paquet servi = current_ezbr exigé)"
         env:
           SUPABASE_FUNCTIONS_TOKEN: ${{ secrets.SUPABASE_FUNCTIONS_TOKEN }}
+          SUPABASE_MIGRATIONS_READ_TOKEN: ${{ secrets.SUPABASE_MIGRATIONS_READ_TOKEN }}
         run: |
           set +x
           node edge-prod.mjs rollback-put "$RUNNER_TEMP/w/base.ezbr" "$RUNNER_TEMP/w/meta.json" "$RUNNER_TEMP/w/marker"

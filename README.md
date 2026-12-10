@@ -1,6 +1,6 @@
-# Passerelle de production Pacehood (dépôt public minimal, proposé : pacehood-deploy-gate)
+# Passerelle de production Pacehood (dépôt public minimal)
 
-État : fichiers préparés dans le dépôt privé, jamais exécutés, aucun dépôt public créé. Rien ici ne vaut autorisation : l’approbation du propriétaire est celle de l’environnement GitHub « production » (ou « production-rollback »).
+Les workflows s’exécutent depuis la branche par défaut, après approbation de l’environnement GitHub « production » ou « production-rollback ».
 
 Cette passerelle ne contient aucun code applicatif et aucun secret. Elle fait trois choses seulement : relire un paquet Edge déjà construit dans le dépôt privé (lecture seule), le vérifier (sha256 exact), l’envoyer une fois à la fonction `pacehood-api` de production, avec restauration automatique si un contrôle diverge.
 
@@ -29,7 +29,7 @@ Convention du dépôt privé : le workflow « V2 précontrôle Edge production �
 ## Lancer une livraison
 
 1. github.com, dépôt public, onglet Actions, « Déploiement Edge production », « Run workflow » sur la branche `main`.
-2. Saisir : numéro du run privé (chiffres), SHA du candidat (40 caractères), sha256 du paquet candidat, sha256 du paquet actuellement servi (doit être la base épinglée dans le workflow, aujourd’hui commençant par `7164b364`), identifiant du GO.
+2. Saisir : numéro du run privé (chiffres), SHA du candidat (40 caractères), sha256 du paquet candidat, sha256 du paquet actuellement servi (doit être la base épinglée dans le workflow, aujourd’hui commençant par `8b20acf6`), identifiant du GO.
 3. Le run se met en attente (« Review deployments »). Lire son titre : il reprend l’identifiant du GO et le sha256 ; comparer ce sha256 à celui du résumé du run privé. Puis approuver, ou rejeter.
 4. Lire le résumé final : empreinte du paquet servi par le fournisseur, statuts HTTP des sondes. En cas d’échec après envoi, le paquet précédent est renvoyé automatiquement ; ne jamais relancer le même run (« Re-run » refusé) : nouveau run, nouvel identifiant.
 
@@ -52,12 +52,22 @@ Même chemin avec « Retour arrière Edge production » (environnement `producti
 
 - Usage unique du `go_id` : non contrôlé par machine (le jeton du dépôt n’a que `contents: read`) ; la garantie est l’approbation de chaque run par le propriétaire et le refus des « Re-run ».
 - Les erreurs de saisie sont constatées après l’approbation (le job s’arrête avant tout accès aux jetons d’écriture).
-- Le contenu du paquet n’est garanti que par son sha256 et par le run privé : le contrôle de périmètre (descendance de la base, SQL, dépendances, reconstruction de la base) doit rester dans le workflow privé qui construit l’artefact. Aucun SQL ici.
-- Le run privé n’est pas lié à un fichier de workflow précis (ajout possible plus tard).
+- Le contenu du paquet n’est garanti que par son sha256 et par le run privé : le contrôle de périmètre (descendance, dépendances, reconstruction) reste dans le workflow privé. La passerelle relit le registre SQL via le point d’accès Management en lecture seule.
+- L’envoi d’un candidat accepte uniquement un artefact du workflow privé de précontrôle lancé manuellement depuis main.
 - Mettre à jour la base épinglée (commit relu) seulement après validation d’une livraison : avant, le retour arrière en dépend.
 - Jetons valables 30 jours : renouveler avant échéance, révoquer après usage unique si possible.
-- Jamais exécuté : aucune preuve de fonctionnement réel (lecture de l’artefact privé, PATCH, restauration) à ce jour.
+- Les essais de cette version du contrôle en lecture seule ont accepté le paquet v33 et rejeté le paquet v32 sur le registre commercial. Ils n’ont déclenché aucun PATCH.
 
 ## Essais locaux
 
 `node --check edge-prod.mjs` puis `node test-edge-prod.mjs` (sans réseau ni secret) ; `actionlint .github/workflows/*.yml`.
+
+## Contrôle bloquant des migrations
+
+Le contrôle s’applique à chaque PATCH de déploiement, restauration automatique ou retour arrière manuel. La passerelle extrait le manifeste compilé du paquet EZBR avec l’image Edge Runtime épinglée, sans exécuter le code applicatif. Pour un déploiement normal, le SHA source embarqué doit correspondre au SHA approuvé et le paquet relu pour le retour arrière doit également être compatible.
+
+La comparaison utilise les noms et SHA-256 de `public.schema_migrations`, lus via l’API Management Supabase en lecture seule juste avant l’envoi. Un écart, une absence de manifeste ou un défaut d’accès arrête l’opération avant l’écriture du marqueur de tentative. Pendant ce contrôle et la livraison, ne pas appliquer de migration par une autre voie.
+
+Chaque environnement peut fournir `SUPABASE_MIGRATIONS_READ_TOKEN`, limité à la permission `database_read` du projet commercial. Sans ce secret, le jeton Supabase existant doit disposer de cette permission. En cas de refus, la chaîne s’arrête avec `STOP_MIGRATIONS`. Aucune configuration de secret n’est modifiée par les workflows.
+
+La commande `node edge-prod.mjs verify-migrations <paquet.ezbr> <sha256> [sha-source]` permet de vérifier un paquet via l’API en lecture seule. Elle n’écrit ni dans la base ni dans les fonctions.

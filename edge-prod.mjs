@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { assertProductionMigrations, MigrationCheckError, readBundleMigrations } from './migration-preflight.mjs';
 
 const e = process.env; const SLUG = 'pacehood-api'; const REF = e.PROJECT_REF; const LIMIT = 5242880;
 const API = `https://api.supabase.com/v1/projects/${REF}/functions/${SLUG}`;
@@ -27,12 +28,12 @@ async function mgmt(method, path, init = {}) {
   return r;
 }
 const meta = async () => { const j = await (await mgmt('GET', '')).json(); return { slug: j.slug, version: j.version, status: j.status, verify_jwt: j.verify_jwt, entrypoint_path: j.entrypoint_path, import_map_path: j.import_map_path, ezbr_sha256: j.ezbr_sha256 }; };
-const sameShape = (m, ref) => m.slug === SLUG && m.status === 'ACTIVE' && typeof m.verify_jwt === 'boolean' && m.verify_jwt === ref.verify_jwt && m.entrypoint_path === ref.entrypoint_path && m.import_map_path === ref.import_map_path;
-const validShape = (m) => m.slug === SLUG && m.status === 'ACTIVE' && typeof m.verify_jwt === 'boolean' && !!m.entrypoint_path && !!m.import_map_path;
+const sameShape = (m, ref) => m.slug === SLUG && m.status === 'ACTIVE' && m.verify_jwt === true && m.verify_jwt === ref.verify_jwt && m.entrypoint_path === ref.entrypoint_path && m.import_map_path === ref.import_map_path;
+const validShape = (m) => m.slug === SLUG && m.status === 'ACTIVE' && m.verify_jwt === true && !!m.entrypoint_path && !!m.import_map_path;
 /** Paquet EZBR : empreinte exacte, signature, Brotli lisible, taille plausible, sous la limite du fournisseur. */
 function checkPkg(b, sha, tag = 'STOP_PACKAGE') {
   need(b.length < LIMIT && H(b) === sha, `${tag} empreinte ou taille du paquet inattendue`); need(b.subarray(0, 4).toString('latin1') === 'EZBR', `${tag} signature EZBR absente`);
-  let z; try { z = zlib.brotliDecompressSync(b.subarray(4)); } catch { fail(`${tag} décompression Brotli impossible`); }
+  let z; try { z = zlib.brotliDecompressSync(b.subarray(4), { maxOutputLength: 64e6 }); } catch { fail(`${tag} décompression Brotli impossible`); }
   need(z.length > 1e6 && z.length < 64e6, `${tag} taille de l’ESZIP inattendue`); return b;
 }
 const readPkg = (file, sha, tag) => checkPkg(fs.readFileSync(file), sha, tag);
@@ -65,7 +66,21 @@ async function gh(label, path, redirect = false) {
   return r;
 }
 /** Un seul PATCH (SEULE écriture). verify_jwt, entrypoint et import map = ceux relevés avant l’envoi, jamais déduits. */
-async function put(b, ref) {
+async function checkMigrations(bundle, { source, rollback } = {}) {
+  try {
+    const manifests = [{ label: 'paquet à publier', migrations: readBundleMigrations(bundle, source) }];
+    if (rollback) manifests.push({ label: 'paquet de retour', migrations: readBundleMigrations(rollback) });
+    const count = await assertProductionMigrations(manifests, e.SUPABASE_MIGRATIONS_READ_TOKEN || e.SUPABASE_FUNCTIONS_TOKEN);
+    out({ ok: true, check: 'migrations', count, sourceSha: manifests[0].migrations.sourceSha, rollbackChecked: Boolean(rollback) });
+  } catch (error) {
+    fail('STOP_MIGRATIONS ' + (error instanceof MigrationCheckError ? error.message : 'contrôle impossible'));
+  }
+}
+
+async function put(b, ref, { rollback, source, checkState, marker } = {}) {
+  await checkMigrations(b, { source, rollback });
+  if (checkState) await checkState();
+  if (marker) fs.writeFileSync(marker, '1', { flag: 'wx' });
   const q = new URLSearchParams({ verify_jwt: String(ref.verify_jwt), entrypoint_path: ref.entrypoint_path, import_map_path: ref.import_map_path, ezbr_sha256: H(b) });
   const r = await mgmt('PATCH', '?' + q.toString(), { body: b, headers: { 'Content-Type': 'application/vnd.denoland.eszip' }, timeout: 240000 });
   let v = null; try { v = (await r.json()).version ?? null; } catch { /* corps non lu, volontairement */ }
@@ -77,9 +92,9 @@ async function waitFor(sha, ref, tries = 12) {
   return { ok: false, meta: m };
 }
 // Sondes anonymes en GET (aucune donnée, aucune session) : codes avant/après identiques ; santé, session et captcha exigés.
-const PROBES = ['/_health/live', '/_health/ready', '/_api/auth/session', '/_api/security/captcha', '/_api/profile/me', '/_api/clubs/list', '/_api/runs/list'];
+const PROBES = ['/_api/app/release?platform=ios', '/_api/app/release?platform=android', '/_api/auth/session', '/_api/security/captcha', '/_api/profile/me', '/_api/clubs/list', '/_api/runs/list'];
 // Codes exigés (relevés le 03/12 sur la v6 servie) ; les autres sondes doivent seulement rester identiques avant et après l’envoi.
-const FIXED = { '/_api/auth/session': 401, '/_api/security/captcha': 200 };
+const FIXED = { '/_api/auth/session': 401, '/_api/security/captcha': 200, '/_api/app/release?platform=ios': 200, '/_api/app/release?platform=android': 200 };
 async function probe(path) {
   try {
     const r = await fetch(BASEURL + path, { signal: AbortSignal.timeout(45000) }); let extra = null;
@@ -106,6 +121,10 @@ if (cmd === 'check-inputs') {
   const [file] = args; const repo = e.SOURCE_REPO; need(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? '') && /^[0-9]{5,15}$/.test(e.RUN_ID ?? ''), 'source invalide'); need(/^[a-z0-9-]{6,60}$/.test(e.ARTIFACT_NAME ?? ''), 'nom d’artefact invalide');
   const run = await (await gh('run', `/repos/${repo}/actions/runs/${e.RUN_ID}`)).json();
   need(run.status === 'completed' && run.conclusion === 'success' && String(run.repository?.full_name).toLowerCase() === repo.toLowerCase(), 'STOP_SOURCE run introuvable, non terminé ou en échec');
+  if (e.CAND_SHA) {
+    need(run.event === 'workflow_dispatch' && run.path === '.github/workflows/v2-precontrole-edge-production.yml' &&
+      run.head_branch === 'main', 'STOP_SOURCE provenance du précontrôle inattendue');
+  }
   const arts = ((await (await gh('artifacts', `/repos/${repo}/actions/runs/${e.RUN_ID}/artifacts?per_page=100`)).json()).artifacts ?? []).filter((a) => a.name === e.ARTIFACT_NAME);
   need(arts.length === 1 && !arts[0].expired && arts[0].size_in_bytes < 2 * LIMIT, 'STOP_SOURCE artefact absent, multiple ou expiré');
   const loc = (await gh('zip', `/repos/${repo}/actions/artifacts/${arts[0].id}/zip`, true)).headers.get('location'); need(loc?.startsWith('https://'), 'STOP_SOURCE redirection inattendue');
@@ -114,6 +133,10 @@ if (cmd === 'check-inputs') {
 } else if (cmd === 'unzip') {
   const [zipFile, name, outFile, sha] = args; need(hex(sha, 64), 'empreinte attendue invalide');
   const b = checkPkg(unzipOne(fs.readFileSync(zipFile), name), sha, 'STOP_SOURCE'); fs.writeFileSync(outFile, b); out({ ok: true, check: 'unzip', bytes: b.length, ezbrSha256: H(b) });
+} else if (cmd === 'verify-migrations') {
+  const [file, digest, source] = args;
+  need(hex(digest, 64) && (!source || hex(source, 40)), 'empreinte ou source du paquet invalide');
+  await checkMigrations(readPkg(file, digest), { source });
 } else if (cmd === 'probe') {
   const o = await probeAll(); fs.writeFileSync(args[0], JSON.stringify(o)); const off = offFixed(o);
   out({ ok: off.length === 0, check: 'probe', statuses: statuses(o), off }); if (off.length) process.exit(1);
@@ -129,10 +152,17 @@ if (cmd === 'check-inputs') {
 } else if (cmd === 'put') {
   const [file, expectNew, beforeProbes, rollbackFile, beforeMeta] = args; const ref = readJson(beforeMeta);
   need(!fs.existsSync(beforeProbes + '.attempted'), 'ALREADY_ATTEMPTED');
-  need(rollbackFile && fs.existsSync(rollbackFile), 'STOP_ROLLBACK paquet de retour absent : aucun envoi'); readPkg(rollbackFile, base, 'STOP_ROLLBACK');
-  need(hex(expectNew, 64) && expectNew !== base, 'empreinte attendue du candidat invalide'); const b = readPkg(file, expectNew); const m = await meta();
-  need(m.ezbr_sha256 === base && m.version === ref.version && sameShape(m, ref), 'STOP_BASELINE_DRIFT juste avant l’envoi');
-  fs.writeFileSync(beforeProbes + '.attempted', '1'); const v = await put(b, ref); out({ ok: true, check: 'put', versionBefore: m.version, versionReturned: v, sent: H(b), bytes: b.length });
+  need(rollbackFile && fs.existsSync(rollbackFile), 'STOP_ROLLBACK paquet de retour absent : aucun envoi'); const backup = readPkg(rollbackFile, base, 'STOP_ROLLBACK');
+  need(hex(expectNew, 64) && expectNew !== base && hex(e.CAND_SHA, 40), 'empreinte ou SHA source du candidat invalide');
+  const b = readPkg(file, expectNew);
+  const v = await put(b, ref, {
+    rollback: backup, source: e.CAND_SHA, marker: beforeProbes + '.attempted',
+    checkState: async () => {
+      const current = await meta();
+      need(current.ezbr_sha256 === base && current.version === ref.version && sameShape(current, ref), 'STOP_BASELINE_DRIFT juste avant l’envoi');
+    },
+  });
+  out({ ok: true, check: 'put', versionBefore: ref.version, versionReturned: v, sent: H(b), bytes: b.length });
 } else if (cmd === 'post') {
   const ref = readJson(args[1]); const w = await waitFor(args[0], ref);
   out({ ok: w.ok, check: 'post', version: w.meta?.version, ezbr_sha256: w.meta?.ezbr_sha256, status: w.meta?.status, verify_jwt: w.meta?.verify_jwt }); if (!w.ok) process.exit(1);
@@ -155,5 +185,13 @@ if (cmd === 'check-inputs') {
   // Retour arrière après coup : paquet de base issu du dépôt privé, UN seul PATCH. Le paquet servi doit être exactement CURRENT_EZBR.
   const [pkg, metaOut, marker] = args; const cur = e.CURRENT_EZBR; need(hex(cur, 64) && cur !== base, 'paquet servi attendu invalide ou déjà égal à la base'); need(!fs.existsSync(marker), 'ALREADY_ATTEMPTED');
   const b = readPkg(pkg, base, 'STOP_ROLLBACK'); const m = await meta(); need(m.ezbr_sha256 === cur, `STOP_STATE_DRIFT empreinte servie ${String(m.ezbr_sha256).slice(0, 8)} ≠ annoncée ${cur.slice(0, 8)}`); need(validShape(m), 'STOP_CONFIG_DRIFT statut ou configuration illisible');
-  fs.writeFileSync(metaOut, JSON.stringify(m)); fs.writeFileSync(marker, '1'); const v = await put(b, m); out({ ok: true, check: 'rollback-put', versionBefore: m.version, versionReturned: v, sent: H(b), bytes: b.length });
+  fs.writeFileSync(metaOut, JSON.stringify(m));
+  const v = await put(b, m, {
+    marker,
+    checkState: async () => {
+      const current = await meta();
+      need(current.ezbr_sha256 === cur && current.version === m.version && sameShape(current, m), 'STOP_STATE_DRIFT avant retour arrière');
+    },
+  });
+  out({ ok: true, check: 'rollback-put', versionBefore: m.version, versionReturned: v, sent: H(b), bytes: b.length });
 } else fail('commande inconnue');
