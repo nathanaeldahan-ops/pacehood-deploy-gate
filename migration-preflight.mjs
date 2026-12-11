@@ -67,13 +67,16 @@ export function readBundleMigrations(ezbr, expectedSource) {
     fs.writeFileSync(path.join(input, 'package.eszip'), zlib.brotliDecompressSync(
       ezbr.subarray(4), { maxOutputLength: MAX_ESZIP_BYTES },
     ));
+    // Image tirée d'abord, séparément : le réseau est coupé pour le conteneur d'extraction (ci-dessous), jamais pour ce tirage.
+    const pull = spawnSync('docker', ['pull', RUNTIME], { encoding: 'utf8', timeout: 180_000 });
+    if (pull.status !== 0) stop('extraction du paquet Edge en échec, image introuvable (' + String(pull.stderr || pull.stdout || pull.error || '').trim().replace(/\s+/g, ' ').slice(0, 200) + ')');
     const result = spawnSync('docker', [
       'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
       '--mount', 'type=bind,source=' + input + ',target=/input,readonly',
       '--mount', 'type=bind,source=' + output + ',target=/output',
       RUNTIME, 'unbundle', '--eszip', '/input/package.eszip', '--output', '/output',
-    ], { stdio: 'ignore', timeout: 180_000 });
-    if (result.status !== 0) stop('extraction du paquet Edge en échec');
+    ], { encoding: 'utf8', timeout: 180_000 });
+    if (result.status !== 0) stop('extraction du paquet Edge en échec (' + String(result.stderr || result.stdout || result.error || '').trim().replace(/\s+/g, ' ').slice(0, 200) + ')');
 
     const layouts = [
       { entry: 'supabase/pacehood-api/index.ts', from: '../../migrations.ts', manifest: 'migrations.ts' },
