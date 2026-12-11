@@ -72,7 +72,14 @@ export function readBundleMigrations(ezbr, expectedSource) {
       ezbr.subarray(4), { maxOutputLength: MAX_ESZIP_BYTES },
     ));
     // Image tirée d'abord, séparément : le réseau est coupé pour le conteneur d'extraction (ci-dessous), jamais pour ce tirage.
-    const pull = spawnSync('docker', ['pull', RUNTIME], { encoding: 'utf8', timeout: 180_000 });
+    // 11/12 : public.ecr.aws refuse parfois le tirage (toomanyrequests). Repli sur Docker Hub avec la MÊME empreinte (digest) :
+    // l'image est identique octet pour octet, seul le registre change.
+    let image = RUNTIME;
+    let pull = spawnSync('docker', ['pull', image], { encoding: 'utf8', timeout: 180_000 });
+    if (pull.status !== 0 && /^public\.ecr\.aws\/supabase\/edge-runtime@sha256:[0-9a-f]{64}$/.test(RUNTIME)) {
+      image = 'docker.io/' + RUNTIME.slice('public.ecr.aws/'.length);
+      pull = spawnSync('docker', ['pull', image], { encoding: 'utf8', timeout: 180_000 });
+    }
     if (pull.status !== 0) stop('extraction du paquet Edge en échec, image introuvable (' + String(pull.stderr || pull.stdout || pull.error || '').trim().replace(/\s+/g, ' ').slice(0, 200) + ')');
     // chmod 777 seul n'a pas suffi en conditions réelles (même panic ensuite) : le conteneur tourne maintenant explicitement
     // sous l'UID/GID de cet hôte (celui qui a créé et possède ces dossiers), ce qui lève toute ambiguïté de permission,
@@ -84,7 +91,7 @@ export function readBundleMigrations(ezbr, expectedSource) {
       'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...userArgs,
       '--mount', 'type=bind,source=' + input + ',target=/input,readonly',
       '--mount', 'type=bind,source=' + output + ',target=/output',
-      RUNTIME, 'unbundle', '--eszip', '/input/package.eszip', '--output', '/output',
+      image, 'unbundle', '--eszip', '/input/package.eszip', '--output', '/output',
     ], { encoding: 'utf8', timeout: 180_000 });
     if (result.status !== 0) stop('extraction du paquet Edge en échec (' + String(result.stderr || result.stdout || result.error || '').trim().replace(/\s+/g, ' ').slice(0, 200) + ')');
 
@@ -110,7 +117,16 @@ export function readBundleMigrations(ezbr, expectedSource) {
   }
 }
 
-export async function assertProductionMigrations(bundles, token, fetchFn = fetch) {
+/** Migrations additives en attente admises pour le paquet à publier seulement : liste explicite fournie à chaque envoi
+ *  (entrée du workflow), jamais déduite. Le code du paquet doit démarrer sans elles (PENDING_ADDITIVE_MIGRATIONS) ;
+ *  le paquet de retour reste strict. Une migration admise doit être plus récente que toute la base de production. */
+export function parseAllowedPending(raw) {
+  const names = String(raw ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  if (names.length > 3 || names.some(n => !/^\d{4}_[a-z0-9_]+\.sql$/.test(n))) stop('liste des migrations en attente invalide');
+  return names;
+}
+
+export async function assertProductionMigrations(bundles, token, fetchFn = fetch, { allowPending = [] } = {}) {
   if (!/^sbp_[A-Za-z0-9_-]{20,}$/.test(token ?? '')) stop('jeton de lecture des migrations absent ou invalide');
   let response;
   try {
@@ -125,8 +141,14 @@ export async function assertProductionMigrations(bundles, token, fetchFn = fetch
   if (!response.ok) stop('registre de production HTTP ' + response.status);
   let rows;
   try { rows = await response.json(); } catch { stop('réponse du registre illisible'); }
-  for (const { label, migrations } of bundles) {
+  const newest = rows.map(r => r?.name).filter(n => typeof n === 'string').sort().pop() ?? '';
+  for (const [index, { label, migrations }] of bundles.entries()) {
     const drift = migrationDrift(migrations.rows, rows);
+    if (index === 0 && allowPending.length) {
+      const allowed = drift.unapplied.filter(n => allowPending.includes(n) && n > newest);
+      if (allowed.length !== allowPending.length) stop(label + ' migrations en attente annoncées absentes ou non nouvelles ' + JSON.stringify({ allowPending, unapplied: drift.unapplied }));
+      drift.unapplied = drift.unapplied.filter(n => !allowed.includes(n));
+    }
     if (Object.values(drift).some(names => names.length)) {
       stop(label + ' ' + JSON.stringify(drift));
     }

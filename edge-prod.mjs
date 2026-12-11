@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
-import { assertProductionMigrations, MigrationCheckError, readBundleMigrations } from './migration-preflight.mjs';
+import { assertProductionMigrations, MigrationCheckError, parseAllowedPending, readBundleMigrations } from './migration-preflight.mjs';
 
 const e = process.env; const SLUG = 'pacehood-api'; const REF = e.PROJECT_REF; const LIMIT = 5242880;
 const API = `https://api.supabase.com/v1/projects/${REF}/functions/${SLUG}`;
@@ -70,8 +70,9 @@ async function checkMigrations(bundle, { source, rollback } = {}) {
   try {
     const manifests = [{ label: 'paquet à publier', migrations: readBundleMigrations(bundle, source) }];
     if (rollback) manifests.push({ label: 'paquet de retour', migrations: readBundleMigrations(rollback) });
-    const count = await assertProductionMigrations(manifests, e.SUPABASE_MIGRATIONS_READ_TOKEN || e.SUPABASE_FUNCTIONS_TOKEN);
-    out({ ok: true, check: 'migrations', count, sourceSha: manifests[0].migrations.sourceSha, rollbackChecked: Boolean(rollback) });
+    const allowPending = parseAllowedPending(e.ALLOW_PENDING_MIGRATIONS);
+    const count = await assertProductionMigrations(manifests, e.SUPABASE_MIGRATIONS_READ_TOKEN || e.SUPABASE_FUNCTIONS_TOKEN, fetch, { allowPending });
+    out({ ok: true, check: 'migrations', count, sourceSha: manifests[0].migrations.sourceSha, rollbackChecked: Boolean(rollback), allowPending });
   } catch (error) {
     fail('STOP_MIGRATIONS ' + (error instanceof MigrationCheckError ? error.message : 'contrôle impossible'));
   }
