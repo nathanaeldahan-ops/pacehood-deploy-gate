@@ -167,7 +167,13 @@ if (cmd === 'check-inputs') {
   const ref = readJson(args[1]); const w = await waitFor(args[0], ref);
   out({ ok: w.ok, check: 'post', version: w.meta?.version, ezbr_sha256: w.meta?.ezbr_sha256, status: w.meta?.status, verify_jwt: w.meta?.verify_jwt }); if (!w.ok) process.exit(1);
 } else if (cmd === 'verify-http') {
-  const after = await probeAll(); const d = diffProbes(readJson(args[0]), after); out({ ok: d.length === 0, check: 'verify-http', diffs: d, statuses: statuses(after) }); if (d.length) process.exit(1);
+  // Premier essai immédiat, puis jusqu'à 4 autres espacés de 5 s (même logique que `post`/waitFor) avant de conclure à un
+  // échec réel : le plan de contrôle (Management API) peut confirmer la nouvelle version avant que tous les nœuds qui
+  // servent réellement le trafic ne l'aient reçue (propagation), ce qui donnerait sinon un faux échec puis un retour
+  // arrière inutile d'un envoi en réalité réussi. Un vrai problème de code, lui, ne se résorbe pas tout seul en 20 s.
+  let after = await probeAll(); let d = diffProbes(readJson(args[0]), after);
+  for (let i = 0; d.length && i < 4; i++) { await sleep(5000); after = await probeAll(); d = diffProbes(readJson(args[0]), after); }
+  out({ ok: d.length === 0, check: 'verify-http', diffs: d, statuses: statuses(after) }); if (d.length) process.exit(1);
 } else if (cmd === 'verify-fixed') {
   const after = await probeAll(); const off = offFixed(after); out({ ok: off.length === 0, check: 'verify-fixed', off, statuses: statuses(after) }); if (off.length) process.exit(1);
 } else if (cmd === 'restore') {
