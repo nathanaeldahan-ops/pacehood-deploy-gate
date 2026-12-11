@@ -74,8 +74,14 @@ export function readBundleMigrations(ezbr, expectedSource) {
     // Image tirée d'abord, séparément : le réseau est coupé pour le conteneur d'extraction (ci-dessous), jamais pour ce tirage.
     const pull = spawnSync('docker', ['pull', RUNTIME], { encoding: 'utf8', timeout: 180_000 });
     if (pull.status !== 0) stop('extraction du paquet Edge en échec, image introuvable (' + String(pull.stderr || pull.stdout || pull.error || '').trim().replace(/\s+/g, ' ').slice(0, 200) + ')');
+    // chmod 777 seul n'a pas suffi en conditions réelles (même panic ensuite) : le conteneur tourne maintenant explicitement
+    // sous l'UID/GID de cet hôte (celui qui a créé et possède ces dossiers), ce qui lève toute ambiguïté de permission,
+    // au lieu de compter sur l'utilisateur interne par défaut de l'image à pouvoir écrire dans un montage externe.
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+    const userArgs = uid !== null && gid !== null ? ['--user', uid + ':' + gid] : [];
     const result = spawnSync('docker', [
-      'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+      'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...userArgs,
       '--mount', 'type=bind,source=' + input + ',target=/input,readonly',
       '--mount', 'type=bind,source=' + output + ',target=/output',
       RUNTIME, 'unbundle', '--eszip', '/input/package.eszip', '--output', '/output',
