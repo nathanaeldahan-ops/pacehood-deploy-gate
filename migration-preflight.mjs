@@ -4,7 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-const RUNTIME = 'public.ecr.aws/supabase/edge-runtime@sha256:983aae7961cf5bded37453013831f4764cd00c91c3cde2eb330b8287fa6f7cc3';
+// Doit rester IDENTIQUE à l'image utilisée pour construire le paquet (précontrôle, workflow v2-precontrole-edge-production.yml,
+// EXPECTED_IMAGE_DIGEST) : "unbundle" avec une autre version de l'image peut échouer à relire un ESZIP valide, même sans aucun
+// problème réel de migrations. Lu depuis l'environnement pour éviter que les deux pins divergent à nouveau ; repli sur
+// l'ancienne valeur codée en dur si la variable n'est pas fournie (compatibilité).
+const RUNTIME = process.env.MIGRATIONS_RUNTIME_IMAGE || 'public.ecr.aws/supabase/edge-runtime@sha256:983aae7961cf5bded37453013831f4764cd00c91c3cde2eb330b8287fa6f7cc3';
 const READ_ONLY = 'https://api.supabase.com/v1/projects/akkgynlwkzwkucfkzouv/database/query/read-only';
 const SELECT_MIGRATIONS = 'select name, sha256 from public.schema_migrations order by name';
 const MAX_ESZIP_BYTES = 64_000_000;
