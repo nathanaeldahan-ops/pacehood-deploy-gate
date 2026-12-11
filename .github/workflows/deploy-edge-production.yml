@@ -24,6 +24,10 @@ on:
       go_id:
         description: 'Identifiant du GO du propriétaire (6 à 40 caractères : lettres, chiffres, tirets)'
         required: true
+      allow_pending_migrations:
+        description: 'Facultatif : migrations additives en attente admises pour le paquet à publier (noms exacts, virgules, 3 au plus, plus récentes que la production)'
+        required: false
+        default: ''
 permissions:
   contents: read
 # Un seul run à la fois (partagé avec le retour arrière), jamais d’annulation d’un run en cours.
@@ -42,6 +46,7 @@ env:
   EXPECT_SHA256: ${{ inputs.sha256 }}
   BASE_EZBR: ${{ inputs.base_ezbr }}
   GO_ID: ${{ inputs.go_id }}
+  ALLOW_PENDING_MIGRATIONS: ${{ inputs.allow_pending_migrations }}
   CAND_SHA: ${{ inputs.cand_sha }}
   ARTIFACT_NAME: precontrole-edge-${{ inputs.cand_sha }}
   ARTIFACT_FILE: cand.ezbr

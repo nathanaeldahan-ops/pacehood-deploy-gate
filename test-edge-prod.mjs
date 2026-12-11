@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { assertProductionMigrations, migrationDrift, parseMigrationModule } from './migration-preflight.mjs';
+import { assertProductionMigrations, migrationDrift, parseAllowedPending, parseMigrationModule } from './migration-preflight.mjs';
 
 const TOOL = path.join(path.dirname(fileURLToPath(import.meta.url)), 'edge-prod.mjs'); const SRC = fs.readFileSync(TOOL, 'utf8');
 const BASE = '7164b364f058d047f9518c3ede41158e12984ef5785be08c92dfd329c9a32456', CAND = 'b'.repeat(64), CUR = 'd'.repeat(64);
@@ -105,6 +105,20 @@ await assert.rejects(() => assertProductionMigrations([migrationPackage], testTo
 await assert.rejects(() => assertProductionMigrations([migrationPackage], undefined, readOnly), /absent ou invalide/);
 await assert.rejects(() => assertProductionMigrations([migrationPackage, { label: 'retour', migrations: { rows: [old50] } }], testToken, readOnly), /retour.*0056.*0050/);
 ok('requête réellement en lecture seule, backup incompatible et échecs de lecture bloquants');
+
+const m57 = { name: '0057_v2_race_multi_distances.sql', sha256: '4'.repeat(64) };
+const pkg57 = { label: 'paquet à publier', migrations: { rows: [...active, m57] } };
+await assert.rejects(() => assertProductionMigrations([pkg57], testToken, readOnly), /unapplied.*0057/);
+assert.equal(await assertProductionMigrations([pkg57, { label: 'retour', migrations: { rows: active } }], testToken, readOnly, { allowPending: [m57.name] }), 2);
+await assert.rejects(() => assertProductionMigrations([pkg57], testToken, readOnly, { allowPending: ['0058_v2_autre.sql'] }), /en attente annoncées absentes/);
+await assert.rejects(() => assertProductionMigrations([{ label: 'paquet à publier', migrations: { rows: [m50] } }, { label: 'retour', migrations: { rows: [...active, m57] } }], testToken, readOnly, { allowPending: [m57.name] }), /en attente annoncées absentes/);
+const old49 = { name: '0049_v2_old.sql', sha256: '5'.repeat(64) };
+await assert.rejects(() => assertProductionMigrations([{ label: 'paquet à publier', migrations: { rows: [old49, ...active] } }], testToken, readOnly, { allowPending: [old49.name] }), /non nouvelles/);
+assert.deepEqual(parseAllowedPending(''), []);
+assert.deepEqual(parseAllowedPending(' 0057_v2_race_multi_distances.sql '), [m57.name]);
+assert.throws(() => parseAllowedPending('0057; drop'), /invalide/);
+assert.throws(() => parseAllowedPending('0001_a.sql,0002_b.sql,0003_c.sql,0004_d.sql'), /invalide/);
+ok('migration additive en attente admise seulement si annoncée, plus récente que la production et pour le paquet à publier');
 
 const putBody = SRC.slice(SRC.indexOf('async function put('), SRC.indexOf('async function waitFor('));
 assert.ok(putBody.indexOf('await checkMigrations(') < putBody.indexOf("mgmt('PATCH'"));
