@@ -64,6 +64,10 @@ export function readBundleMigrations(ezbr, expectedSource) {
   try {
     const input = fs.mkdtempSync(path.join(scratch, 'input-'));
     const output = fs.mkdtempSync(path.join(scratch, 'output-'));
+    // L'utilisateur interne à l'image (non root) a besoin d'écrire dans ce dossier temporaire monté depuis l'hôte ;
+    // sans ce droit, "unbundle" échoue par un panic Rust trompeur ("File does not exist", cause réelle : Permission denied).
+    // Dossier de travail local et éphémère seulement (supprimé juste après, bloc finally) : aucune donnée sensible dedans.
+    fs.chmodSync(output, 0o777);
     fs.writeFileSync(path.join(input, 'package.eszip'), zlib.brotliDecompressSync(
       ezbr.subarray(4), { maxOutputLength: MAX_ESZIP_BYTES },
     ));
