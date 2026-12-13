@@ -38,7 +38,7 @@ env:
   PROJECT_REF: akkgynlwkzwkucfkzouv
   SOURCE_REPO: nathanaeldahan-ops/pacehood-mobile-build
   # Base servie (empreinte EZBR). Constante volontaire : un changement exige un commit relu de ce dépôt après chaque livraison.
-  PINNED_BASE_EZBR: dc838d7eaf5a80c7f03d3bab8dc1d380e583ef90ff8006424510226bc258f7a7
+  PINNED_BASE_EZBR: 3200bdde59c6b044a1e6ae5395cc9ea6fb5ce52081b97e67ea58321ca7370bf8
   # Doit rester identique à EXPECTED_IMAGE_DIGEST du workflow de précontrôle (dépôt pacehood-mobile-build) : c'est cette
   # image qui construit le paquet, migration-preflight.mjs doit utiliser la même pour le relire (voir son commentaire).
   MIGRATIONS_RUNTIME_IMAGE: public.ecr.aws/supabase/edge-runtime@sha256:185b4039d8e8ffe0a3a41b425bd299a51100a590d04e05aa4c2be1d66d09cb5d
